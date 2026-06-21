@@ -14,6 +14,7 @@ from PySide6.QtGui import (
 )
 
 from model_loader import LlamaModel, LLAMA_AVAILABLE, LLAMA_IMPORT_ERROR
+from chat_db import ChatDB
 from chat_engine import ChatEngine
 from workers import GenerationWorker, ModelLoadWorker, TitleWorker
 from settings_dock import SettingsDock
@@ -45,9 +46,10 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Llama Playground")
         self.resize(1280, 820)
 
-        # Core components
+        # Core components — a single shared chat database for engine + dock
         self.model = LlamaModel()
-        self.engine = ChatEngine(self.model)
+        self.chat_db = ChatDB()
+        self.engine = ChatEngine(self.model, self.chat_db)
 
         # State
         self.worker = None
@@ -58,7 +60,7 @@ class MainWindow(QMainWindow):
         # Side panels
         self.settings_dock = SettingsDock(self)
         self.settings_dock.setMinimumWidth(180)
-        self.chat_log_dock = ChatLogDock(self)
+        self.chat_log_dock = ChatLogDock(self, chat_db=self.chat_db)
 
         # Text formats for the transcript
         self._init_formats()
@@ -377,14 +379,11 @@ class MainWindow(QMainWindow):
 
     # ── Generation ───────────────────────────────────────────────────────
 
-    def _ensure_conversation(self):
+    def _ensure_conversation(self, user_text=""):
         """Lazy conversation creation — only when a message is actually sent."""
         if not self.engine.current_conversation_id:
-            user_text = self.input_edit.toPlainText().strip()
-            if user_text:
-                title = " ".join(user_text.split()[:5]) + "..."
-            else:
-                title = "New conversation"
+            user_text = (user_text or "").strip()
+            title = " ".join(user_text.split()[:6]) or "New conversation"
             conv_id = self.engine.chat_db.create_conversation(title)
             self.engine.current_conversation_id = conv_id
             self.engine.current_parent_message_id = None
@@ -401,18 +400,18 @@ class MainWindow(QMainWindow):
         if not user_text:
             return
         self.input_edit.clear()
-        self._ensure_conversation()
+        self._ensure_conversation(user_text)
         self._start_generation(user_text)
 
     def on_regenerate(self):
         if self.streaming or not self.model.is_loaded():
             return
-        last_user = self.engine.last_user_message()
+        # Branch-aware: re-points the active node so the new reply forks as a
+        # sibling of the last user turn instead of chaining onto the old reply.
+        last_user = self.engine.begin_regenerate()
         if not last_user:
             return
-        self.engine.drop_last_exchange()
         self._rebuild_transcript_from_history()
-        self.chat_log_dock.update_history(self.engine)
         self._start_generation(last_user)
 
     def _start_generation(self, user_text):
@@ -492,7 +491,7 @@ class MainWindow(QMainWindow):
         """
         user_msg = self.engine.history[0]["content"] if self.engine.history else ""
         self._title_worker = TitleWorker(self.engine, user_msg, assistant_text)
-        self._title_worker.finished.connect(self._on_title_generated)
+        self._title_worker.title_ready.connect(self._on_title_generated)
         self._title_worker.finished.connect(self._title_worker.deleteLater)
         self._title_worker.start()
 
@@ -567,7 +566,7 @@ class MainWindow(QMainWindow):
             self._title_worker.wait(3000)
         self.settings_dock.save_settings()
         # Saves happen inline after each generation — nothing extra needed here
-        self.engine.chat_db.close()
+        self.chat_db.close()
         super().closeEvent(event)
 
 

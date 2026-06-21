@@ -5,11 +5,13 @@ Every slow operation runs here so the GUI thread never blocks:
  * MetadataWorker  – read & summarise a GGUF header (path inspection)
  * ModelLoadWorker – construct the llama_cpp model
  * GenerationWorker – stream a chat response
+ * TitleWorker      – generate a short conversation title
 
-Workers communicate via Qt signals, which are delivered to the main thread
-through queued connections automatically. No QMetaObject string-dispatch.
+Workers communicate via Qt signals, delivered to the main thread through
+queued connections automatically.
 """
 import os
+import re
 import time
 
 from PySide6.QtCore import QThread, Signal
@@ -19,7 +21,7 @@ from model_loader import LlamaModel
 
 class MetadataWorker(QThread):
     """Read a GGUF header and emit a structured summary."""
-    result = Signal(dict)    # summary dict, includes "_path"
+    result = Signal(dict)      # summary dict, includes "_path"
     failed = Signal(str, str)  # (path, message)
 
     def __init__(self, path):
@@ -64,8 +66,8 @@ class ModelLoadWorker(QThread):
 
 class GenerationWorker(QThread):
     """Stream a chat response from the engine."""
-    token = Signal(str)                       # incremental delta
-    progress = Signal(int, float)             # (token_count, tokens_per_sec) live
+    token = Signal(str)                              # incremental delta
+    progress = Signal(int, float)                    # (token_count, tokens_per_sec) live
     finished_ok = Signal(str, int, int, float, str)  # (full_text, tokens, input_tokens, tps, finish_reason)
     failed = Signal(str)
 
@@ -105,39 +107,86 @@ class GenerationWorker(QThread):
 
 
 class TitleWorker(QThread):
-    """Generate a short summary title for a conversation using the model."""
-    finished = Signal(str)  # generated title
+    """Generate a short, clean conversation title using the model.
+
+    Robust against "thinking" models: any <think>…</think> reasoning is
+    stripped, and if nothing usable remains an empty string is emitted so the
+    caller can fall back to a preview of the first user message.
+    """
+    title_ready = Signal(str)   # NOT 'finished' — that collides with QThread.finished
 
     def __init__(self, engine, user_message: str, assistant_message: str):
         super().__init__()
         self.engine = engine
-        self.user_message = user_message
-        self.assistant_message = assistant_message
+        self.user_message = user_message or ""
+        self.assistant_message = assistant_message or ""
 
     def run(self):
+        if not self.engine.model.is_loaded():
+            self.title_ready.emit("")
+            return
+
         prompt = (
-            "Summarize this conversation in a short, descriptive title "
-            "(max 50 characters). Output ONLY the title, nothing else.\n\n"
-            f"User: {self.user_message[:300]}\n"
-            f"Assistant: {self.assistant_message[:300]}"
+            "Write a short, specific title for the conversation below.\n"
+            "Rules: 3 to 6 words, no quotation marks, no trailing punctuation, "
+            "and reply with ONLY the title.\n\n"
+            f"User: {self.user_message.strip()[:400]}\n"
+            f"Assistant: {self.assistant_message.strip()[:400]}\n\n"
+            "Title:"
         )
         try:
-            stream = self.engine.model.create_chat_completion(
+            resp = self.engine.model.create_chat_completion(
                 [
-                    {"role": "system", "content": "You are a concise title generator."},
+                    {"role": "system",
+                     "content": "You generate concise conversation titles. Output only the title."},
                     {"role": "user", "content": prompt},
                 ],
-                stream=False,
-                temperature=0.2,
-                max_tokens=30,
+                stream=False, temperature=0.3, top_p=0.9, max_tokens=64,
             )
-            choices = stream.get("choices", [])
+            choices = resp.get("choices", []) if isinstance(resp, dict) else []
+            raw = ""
             if choices:
-                title = choices[0].get("message", {}).get("content", "").strip()
-                # Clean up: remove surrounding quotes, limit length
-                title = title.strip('"\'')[:60]
-                self.finished.emit(title)
-            else:
-                self.finished.emit("")
+                raw = (choices[0].get("message") or {}).get("content", "") or ""
+            self.title_ready.emit(self._clean_title(raw))
         except Exception:
-            self.finished.emit("")
+            self.title_ready.emit("")
+
+    # Lines starting like these are reasoning, not a title.
+    _PREAMBLE = re.compile(
+        r"^(okay|ok|so|well|let me|i need|i'?ll|i will|first|the user|here'?s|"
+        r"here is|sure|alright|thinking|analysis|reasoning|hmm|step\s*\d|\d+[.)])",
+        re.I,
+    )
+
+    @classmethod
+    def _clean_title(cls, raw: str) -> str:
+        if not raw:
+            return ""
+        text = raw
+
+        # Drop complete <think>…</think> blocks.
+        text = re.sub(r"<think>.*?</think>", " ", text, flags=re.S | re.I)
+        # If a closing tag survived (opening was truncated away), keep what follows.
+        if "</think>" in text.lower():
+            text = text[text.lower().rfind("</think>") + len("</think>"):]
+        # An unclosed <think> means the model never reached a title.
+        if "<think>" in text.lower():
+            return ""
+
+        candidates = []
+        for line in text.splitlines():
+            s = line.strip()
+            if not s or s.endswith(":"):       # blanks and headings ("Thinking Process:")
+                continue
+            c = s.strip('"\'`“”‘’').strip()
+            c = re.sub(r"^\s*(conversation\s+)?title\s*[:\-–]\s*", "", c, flags=re.I)
+            c = re.sub(r"[*_#]+", "", c)
+            c = re.sub(r"\s+", " ", c).strip(" .,:;—-")
+            if not c or cls._PREAMBLE.match(c):
+                continue
+            if len(c) > 70 or len(c.split()) > 10:   # too long → stray prose
+                continue
+            candidates.append(c)
+
+        # Reasoning models put the final answer last; clean models emit one line.
+        return candidates[-1] if candidates else ""
