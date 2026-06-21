@@ -4,14 +4,11 @@ import sys
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QTextEdit, QPushButton, QSplitter, QPlainTextEdit, QLabel,
+    QPushButton, QSplitter, QPlainTextEdit, QLabel,
     QMessageBox, QFileDialog,
 )
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import (
-    QTextCursor, QTextCharFormat, QTextBlockFormat, QColor, QFont,
-    QAction, QKeySequence,
-)
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QKeySequence
 
 from model_loader import LlamaModel, LLAMA_AVAILABLE, LLAMA_IMPORT_ERROR
 from chat_db import ChatDB
@@ -19,31 +16,19 @@ from chat_engine import ChatEngine
 from workers import GenerationWorker, ModelLoadWorker, TitleWorker
 from settings_dock import SettingsDock
 from chat_log_dock import ChatLogDock
+from code_highlighter import CodeHighlighter
+from chat_input import ChatInput
+from transcript_view import TranscriptView, USER_COLOR, ASSISTANT_COLOR, ERROR_COLOR
 
 USER_COLOR = "#2d7dd2"
 ASSISTANT_COLOR = "#3aa657"
 ERROR_COLOR = "#c0392b"
 
 
-class ChatInput(QPlainTextEdit):
-    """Multi-line input where Enter sends and Shift+Enter inserts a newline."""
-    sendRequested = Signal()
-
-    def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            mods = event.modifiers()
-            if mods & Qt.ShiftModifier:
-                super().keyPressEvent(event)          # newline
-            else:
-                self.sendRequested.emit()              # send (plain or Ctrl+Enter)
-            return
-        super().keyPressEvent(event)
-
-
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Llama Playground")
+        self.setWindowTitle("Silk Llama Playground")
         self.resize(1280, 820)
 
         # Core components — a single shared chat database for engine + dock
@@ -62,9 +47,6 @@ class MainWindow(QMainWindow):
         self.settings_dock.setMinimumWidth(180)
         self.chat_log_dock = ChatLogDock(self, chat_db=self.chat_db)
 
-        # Text formats for the transcript
-        self._init_formats()
-
         # Central chat pane
         central_widget = self._build_central_pane()
         self.setCentralWidget(self._build_horizontal_splitter(central_widget))
@@ -79,28 +61,6 @@ class MainWindow(QMainWindow):
                 "but loading a model needs `pip install llama-cpp-python`."
             )
             self.settings_dock.log_message(f"(import error: {LLAMA_IMPORT_ERROR})")
-
-    # ── Formats ──────────────────────────────────────────────────────────
-
-    def _init_formats(self):
-        self._gap_block = QTextBlockFormat()
-        self._gap_block.setTopMargin(12)
-        self._body_block = QTextBlockFormat()
-        self._body_block.setTopMargin(2)
-        self._meta_block = QTextBlockFormat()
-        self._meta_block.setTopMargin(2)
-
-        self._meta_fmt = QTextCharFormat()
-        self._meta_fmt.setForeground(QColor("#8a8f98"))
-        self._body_fmt = QTextCharFormat()
-
-    def _role_fmt(self, color):
-        fmt = QTextCharFormat()
-        fmt.setForeground(QColor(color))
-        f = QFont()
-        f.setBold(True)
-        fmt.setFont(f)
-        return fmt
 
     # ── Pane builders ────────────────────────────────────────────────────
 
@@ -129,9 +89,7 @@ class MainWindow(QMainWindow):
         return QPlainTextEdit().fontMetrics().height()
 
     def _build_transcript_view(self):
-        self.transcript = QTextEdit()
-        self.transcript.setReadOnly(True)
-        self.transcript.setPlaceholderText("Your conversation will appear here…")
+        self.transcript = TranscriptView()
         return self.transcript
 
     def _build_input_area(self):
@@ -232,64 +190,6 @@ class MainWindow(QMainWindow):
         self.statusBar()
         self.model_label = QLabel("No model loaded")
         self.statusBar().addPermanentWidget(self.model_label)
-
-    # ── Transcript rendering ─────────────────────────────────────────────
-
-    def _cursor_at_end(self):
-        cursor = self.transcript.textCursor()
-        cursor.movePosition(QTextCursor.End)
-        return cursor
-
-    def _scroll_bottom(self):
-        sb = self.transcript.verticalScrollBar()
-        sb.setValue(sb.maximum())
-
-    def _insert_header(self, name, color, ts):
-        cursor = self._cursor_at_end()
-        if not self.transcript.document().isEmpty():
-            cursor.insertBlock(self._gap_block)
-        else:
-            cursor.setBlockFormat(self._gap_block)
-        cursor.insertText(name, self._role_fmt(color))
-        cursor.insertText("   " + ts, self._meta_fmt)
-        cursor.insertBlock(self._body_block)
-        cursor.setCharFormat(self._body_fmt)
-        self.transcript.setTextCursor(cursor)
-        self._scroll_bottom()
-
-    def _append_body_text(self, text):
-        cursor = self._cursor_at_end()
-        cursor.insertText(text, self._body_fmt)
-        self.transcript.setTextCursor(cursor)
-        self._scroll_bottom()
-
-    def _insert_footer(self, text, color="#8a8f98"):
-        cursor = self._cursor_at_end()
-        cursor.insertBlock(self._meta_block)
-        fmt = QTextCharFormat()
-        fmt.setForeground(QColor(color))
-        cursor.insertText(text, fmt)
-        self.transcript.setTextCursor(cursor)
-        self._scroll_bottom()
-
-    def _rebuild_transcript_from_history(self):
-        self.transcript.clear()
-        for msg in self.engine.history:
-            role = msg["role"]
-            if role == "user":
-                self._insert_header("You", USER_COLOR, msg.get("timestamp", ""))
-                self._append_body_text(msg.get("content", ""))
-            elif role == "assistant":
-                self._insert_header("Assistant", ASSISTANT_COLOR, msg.get("timestamp", ""))
-                self._append_body_text(msg.get("content", ""))
-                tok = msg.get("tokens")
-                tps = msg.get("tokens_per_sec")
-                if tok is not None and tps is not None:
-                    foot = f"Output: {tok} tok · {tps:.1f} tok/s"
-                    fr = msg.get("finish_reason")
-                    if fr and fr not in ("stop", None):
-                        foot += f" · {fr}"
-                    self._insert_footer(foot)
 
     # ── Button / state management ────────────────────────────────────────
 
@@ -411,7 +311,7 @@ class MainWindow(QMainWindow):
         last_user = self.engine.begin_regenerate()
         if not last_user:
             return
-        self._rebuild_transcript_from_history()
+        self.transcript.rebuild_from_history(self.engine.history)
         self._start_generation(last_user)
 
     def _start_generation(self, user_text):
@@ -420,9 +320,9 @@ class MainWindow(QMainWindow):
 
         from datetime import datetime
         ts = datetime.now().strftime("%H:%M:%S")
-        self._insert_header("You", USER_COLOR, ts)
-        self._append_body_text(user_text)
-        self._insert_header("Assistant", ASSISTANT_COLOR, ts)
+        self.transcript.insert_header("You", USER_COLOR, ts)
+        self.transcript.append_body_text(user_text)
+        self.transcript.insert_header("Assistant", ASSISTANT_COLOR, ts)
 
         # Note: messages are saved by chat_engine.stream_response() in its finally block
         self.streaming = True
@@ -448,7 +348,7 @@ class MainWindow(QMainWindow):
             self.worker.stop()
 
     def _on_token(self, delta):
-        self._append_body_text(delta)
+        self.transcript.feed_token(delta)
 
     def _on_progress(self, token_count, tps):
         self.statusBar().showMessage(f"Generating…   {token_count} tok  ·  {tps:.1f} tok/s")
@@ -461,7 +361,10 @@ class MainWindow(QMainWindow):
         foot = f"Input: {input_tokens} tok · Output: {tokens} tok · Total: {total_tokens} tok ({pct:.1f}% of {n_ctx:,}) · {tps:.1f} tok/s"
         if finish_reason and finish_reason not in ("stop", None):
             foot += f" · {finish_reason}"
-        self._insert_footer(foot)
+
+        # Finalize any unclosed code block
+        self.transcript.flush()
+        self.transcript.insert_footer(foot)
 
         self.streaming = False
         self._update_buttons()
@@ -475,7 +378,8 @@ class MainWindow(QMainWindow):
             self._generate_title(final_text)
 
     def _on_generation_failed(self, message):
-        self._insert_footer(f"[Error] {message}", color=ERROR_COLOR)
+        self.transcript.flush()
+        self.transcript.insert_footer(f"[Error] {message}", color=ERROR_COLOR)
         self.streaming = False
         self._update_buttons()
         self.chat_log_dock.update_history(self.engine)
@@ -495,21 +399,37 @@ class MainWindow(QMainWindow):
         self._title_worker.finished.connect(self._title_worker.deleteLater)
         self._title_worker.start()
 
+    @staticmethod
+    def _fallback_title(user_msg: str) -> str:
+        """Extract a clean title from the first non-empty line of the user message."""
+        for line in user_msg.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            # Collapse whitespace, strip leading punctuation
+            line = " ".join(line.split())
+            line = line.lstrip("#*-_\u2022\u25cf")
+            # Title-case, cap at ~8 words or 50 chars
+            words = line.split()
+            if len(words) > 8:
+                line = " ".join(words[:8])
+            if len(line) > 50:
+                line = line[:50].rstrip()
+            return line.title() or "Untitled chat"
+        return "Untitled chat"
+
     def _on_title_generated(self, title: str):
         """Apply the generated title to the current conversation."""
         if not self.engine.current_conversation_id:
             return
         if not title:
-            # Fallback to first-message preview
+            # Fallback: extract a clean title from the first user message
             user_msg = self.engine.history[0]["content"] if self.engine.history else ""
-            title = " ".join(user_msg.split()[:5]) + "..."
+            title = self._fallback_title(user_msg)
 
-        from datetime import datetime
-        date_str = datetime.now().strftime("%Y-%m-%d")
-        full_name = f"{title}  ({date_str})"
-
+        # Store just the title — the dock appends the created_at timestamp on display
         self.engine.chat_db.rename_conversation(
-            self.engine.current_conversation_id, full_name
+            self.engine.current_conversation_id, title
         )
         self.chat_log_dock._populate_tree()
 

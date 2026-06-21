@@ -2,10 +2,10 @@
 """Background QThread workers.
 
 Every slow operation runs here so the GUI thread never blocks:
- * MetadataWorker  – read & summarise a GGUF header (path inspection)
- * ModelLoadWorker – construct the llama_cpp model
- * GenerationWorker – stream a chat response
- * TitleWorker      – generate a short conversation title
+ * MetadataWorker  - read & summarise a GGUF header (path inspection)
+ * ModelLoadWorker - construct the llama_cpp model
+ * GenerationWorker - stream a chat response
+ * TitleWorker      - generate a short conversation title
 
 Workers communicate via Qt signals, delivered to the main thread through
 queued connections automatically.
@@ -55,7 +55,7 @@ class ModelLoadWorker(QThread):
 
     def run(self):
         try:
-            self.progress.emit(f"Loading {os.path.basename(self.path)} …")
+            self.progress.emit(f"Loading {os.path.basename(self.path)} ...")
             status = self.model.load(self.path, **self.params)
             info = self.model.describe()
             info["status"] = status
@@ -109,11 +109,11 @@ class GenerationWorker(QThread):
 class TitleWorker(QThread):
     """Generate a short, clean conversation title using the model.
 
-    Robust against "thinking" models: any <think>…</think> reasoning is
+    Robust against "thinking" models: any <think>...</think> reasoning is
     stripped, and if nothing usable remains an empty string is emitted so the
     caller can fall back to a preview of the first user message.
     """
-    title_ready = Signal(str)   # NOT 'finished' — that collides with QThread.finished
+    title_ready = Signal(str)   # NOT 'finished' - that collides with QThread.finished
 
     def __init__(self, engine, user_message: str, assistant_message: str):
         super().__init__()
@@ -128,7 +128,7 @@ class TitleWorker(QThread):
 
         prompt = (
             "Write a short, specific title for the conversation below.\n"
-            "Rules: 3 to 6 words, no quotation marks, no trailing punctuation, "
+            "Rules: 6 to 12 words, no quotation marks, no trailing punctuation, "
             "and reply with ONLY the title.\n\n"
             f"User: {self.user_message.strip()[:400]}\n"
             f"Assistant: {self.assistant_message.strip()[:400]}\n\n"
@@ -137,11 +137,17 @@ class TitleWorker(QThread):
         try:
             resp = self.engine.model.create_chat_completion(
                 [
-                    {"role": "system",
-                     "content": "You generate concise conversation titles. Output only the title."},
+                    {
+                        "role": "system",
+                        "content": (
+                            "/no_think\n"
+                            "You generate concise conversation titles. "
+                            "Output only the title, nothing else."
+                        ),
+                    },
                     {"role": "user", "content": prompt},
                 ],
-                stream=False, temperature=0.3, top_p=0.9, max_tokens=64,
+                stream=False, temperature=0.6, top_p=0.9, max_tokens=512,
             )
             choices = resp.get("choices", []) if isinstance(resp, dict) else []
             raw = ""
@@ -164,7 +170,7 @@ class TitleWorker(QThread):
             return ""
         text = raw
 
-        # Drop complete <think>…</think> blocks.
+        # Drop complete <think>...</think> blocks.
         text = re.sub(r"<think>.*?</think>", " ", text, flags=re.S | re.I)
         # If a closing tag survived (opening was truncated away), keep what follows.
         if "</think>" in text.lower():
@@ -178,13 +184,17 @@ class TitleWorker(QThread):
             s = line.strip()
             if not s or s.endswith(":"):       # blanks and headings ("Thinking Process:")
                 continue
-            c = s.strip('"\'`“”‘’').strip()
+            # Strip leading slash-commands (/no_think, /think, etc.)
+            s = re.sub(r"^/\w+\s*", "", s)
+            if not s.strip():
+                continue
+            c = s.strip('"\'`""''').strip()
             c = re.sub(r"^\s*(conversation\s+)?title\s*[:\-–]\s*", "", c, flags=re.I)
             c = re.sub(r"[*_#]+", "", c)
             c = re.sub(r"\s+", " ", c).strip(" .,:;—-")
             if not c or cls._PREAMBLE.match(c):
                 continue
-            if len(c) > 70 or len(c.split()) > 10:   # too long → stray prose
+            if len(c) > 100 or len(c.split()) > 12:   # too long → stray prose
                 continue
             candidates.append(c)
 

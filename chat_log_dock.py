@@ -369,6 +369,8 @@ class ChatLogDock(QWidget):
 
     def _load_conversation(self, conv_id: int):
         """Load the full path to the latest message in a conversation."""
+        import sys
+        print(f"[DEBUG dock] _load_conversation({conv_id})", file=sys.stderr)
         conv = self.chat_db.get_conversation(conv_id)
         if not conv:
             return
@@ -378,13 +380,14 @@ class ChatLogDock(QWidget):
             return
 
         history = self.chat_db.load_conversation(conv_id)
+        print(f"[DEBUG dock] loaded {len(history)} messages from DB", file=sys.stderr)
         mw.engine.history = history
         mw.engine.current_conversation_id = conv_id
         mw.engine.current_parent_message_id = self.chat_db.find_leaf_message(conv_id)
         mw.engine._needs_title = False  # existing conversation already named
 
         mw.transcript.clear()
-        mw._rebuild_transcript_from_history()
+        mw.transcript.rebuild_from_history(history)
         self._populate_tree()
         self._focus_current(mw.engine)
         mw._update_buttons()
@@ -399,9 +402,15 @@ class ChatLogDock(QWidget):
             return
         self.current_conversation_id = conv_id
 
-        mw.engine.load_history_path(message_id)
+        # Load the specific root→target path and set engine state
+        history = self.chat_db.load_history_path(message_id)
+        mw.engine.history = history
+        mw.engine.current_conversation_id = conv_id
+        mw.engine.current_parent_message_id = message_id
+        mw.engine._needs_title = False
+
         mw.transcript.clear()
-        mw._rebuild_transcript_from_history()
+        mw.transcript.rebuild_from_history(history)
         self._populate_tree()
         self._focus_current(mw.engine)
         mw._update_buttons()

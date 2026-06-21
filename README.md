@@ -1,4 +1,4 @@
-# Llama Playground
+# Silk Llama Playground
 
 A small desktop playground for running local **GGUF** models through
 [`llama-cpp-python`](https://github.com/abetlen/llama-cpp-python), built with

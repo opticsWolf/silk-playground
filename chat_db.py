@@ -261,12 +261,9 @@ class ChatDB:
 
     # ── Integration with ChatEngine ──────────────────────────────────────
 
-    def load_conversation(self, conversation_id: int) -> list[dict]:
-        """Load a conversation as engine-history dicts (path to the latest leaf)."""
-        leaf_id = self.find_leaf_message(conversation_id)
-        if leaf_id is None:
-            return []
-        messages = self.load_conversation_path(leaf_id)
+    def load_history_path(self, message_id: int) -> list[dict]:
+        """Load the path from root to *message_id* as engine-history dicts."""
+        messages = self.load_conversation_path(message_id)
         history = []
         for msg in messages:
             history.append({
@@ -278,3 +275,10 @@ class ChatDB:
                 "finish_reason": msg.get("finish_reason"),
             })
         return history
+
+    def load_conversation(self, conversation_id: int) -> list[dict]:
+        """Load a conversation as engine-history dicts (path to the latest leaf)."""
+        leaf_id = self.find_leaf_message(conversation_id)
+        if leaf_id is None:
+            return []
+        return self.load_history_path(leaf_id)

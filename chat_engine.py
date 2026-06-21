@@ -6,10 +6,11 @@ The engine uses ``create_chat_completion`` so the model's own chat template
 back to a generic text template only if chat completion is unavailable.
 
 ``stream_response`` is a generator that yields incremental text deltas. It is
-written so that finalisation (writing the turn into history, computing token
-stats) happens in a ``finally`` block — meaning it runs whether the stream ends
-naturally, is stopped by the user, or raises. That is the reliable "generation
-finished" signal the previous version lacked.
+written so that finalisation (writing the turn into history + the database,
+computing token stats) happens in a ``finally`` block — meaning it runs whether
+the stream ends naturally, is stopped by the user, or raises.  That is the
+reliable "generation finished" signal, and it guarantees every completed turn
+is persisted exactly once.
 """
 import time
 import threading
@@ -22,16 +23,18 @@ _GEN_KEYS = ("temperature", "top_p", "top_k", "repeat_penalty", "max_tokens", "s
 
 
 class ChatEngine:
-    def __init__(self, model: LlamaModel):
+    def __init__(self, model: LlamaModel, chat_db: ChatDB | None = None):
         self.model = model
         self.history = []        # list of {role, content, timestamp, tokens, tokens_per_sec, finish_reason}
         self.system_prompt = ""
         self._stop = threading.Event()
         self.last_stats = {}
-        self.chat_db = ChatDB()
+        # A single shared ChatDB is injected by MainWindow so the engine
+        # (worker thread) and the dock (UI thread) talk to the same store.
+        self.chat_db = chat_db or ChatDB()
         self.current_conversation_id = None
         self.current_parent_message_id = None  # active branch node in the message tree
-        self._needs_title = False               # set when a new conversation is created lazily
+        self._needs_title = False               # set when a new conversation needs an auto title
 
     # ── Configuration ────────────────────────────────────────────────────
 
@@ -84,6 +87,40 @@ class ChatEngine:
             return self.history.pop()["content"]
         return None
 
+    def begin_regenerate(self):
+        """Prepare a regeneration as a *new branch*.
+
+        Re-points ``current_parent_message_id`` to the parent of the most recent
+        user turn so the fresh attempt forks as a sibling of that turn (instead
+        of being chained onto the reply we're replacing), then drops the last
+        exchange from the in-memory history.
+
+        Returns the user text to resend, or ``None`` if there's nothing to do.
+        """
+        last_user = self.last_user_message()
+        if last_user is None:
+            return None
+
+        tip = self.current_parent_message_id
+        if tip is not None:
+            msg = self.chat_db.get_message(tip)
+            if msg is not None:
+                if msg["role"] == "assistant":
+                    user_id = msg["parent_message_id"]
+                elif msg["role"] == "user":
+                    user_id = tip
+                else:
+                    user_id = None
+                if user_id is not None:
+                    parent = self.chat_db.get_message(user_id)
+                    self.current_parent_message_id = (
+                        parent["parent_message_id"] if parent else None)
+                else:
+                    self.current_parent_message_id = None
+
+        self.drop_last_exchange()
+        return last_user
+
     # ── Prompt building ──────────────────────────────────────────────────
 
     def _build_messages(self, user_input):
@@ -110,13 +147,28 @@ class ChatEngine:
         parts.append("Assistant:")
         return "\n".join(parts)
 
+    def _count_prompt_tokens(self, user_input):
+        """Best-effort input-token count for the prompt (system + history + input)."""
+        if not self.model.is_loaded():
+            return 0
+        parts = []
+        if self.system_prompt.strip():
+            parts.append(self.system_prompt)
+        for msg in self.history:
+            if msg["role"] in ("user", "assistant"):
+                parts.append(f"{msg['role']}: {msg['content']}")
+        parts.append(user_input)
+        text = "\n".join(parts)
+        n = self.model.count_tokens(text)
+        return n if n is not None else len(text.split())
+
     # ── Streaming generation ─────────────────────────────────────────────
 
     def stream_response(self, user_input, gen_params):
         """Yield incremental text deltas for *user_input*.
 
         On completion (normal, stopped or errored) the user+assistant turns are
-        written to history and ``self.last_stats`` is populated.
+        written to history + the database and ``self.last_stats`` is populated.
         """
         self.last_stats = {}
 
@@ -172,7 +224,7 @@ class ChatEngine:
             # Consumer closed us (e.g. worker stopping) — finalise quietly.
             finish_reason = finish_reason or "stopped"
             raise
-        except Exception as exc:  # surface as a visible error delta
+        except Exception as exc:  # surface as a visible error
             error = str(exc)
             finish_reason = "error"
         finally:
@@ -181,22 +233,7 @@ class ChatEngine:
             if tokens is None:
                 tokens = len(full_text.split())  # rough fallback
             tps = (tokens / elapsed) if elapsed > 0 else 0.0
-
-            # Count input tokens (prompt = system + history)
-            input_tokens = 0
-            if self.model.is_loaded():
-                prompt_parts = []
-                if self.system_prompt.strip():
-                    prompt_parts.append(self.system_prompt)
-                for msg in self.history:
-                    if msg["role"] in ("user", "assistant"):
-                        prompt_parts.append(f"{msg['role']}: {msg['content']}")
-                prompt_parts.append(user_input)
-                prompt_text = "\n".join(prompt_parts)
-                input_tokens = self.model.count_tokens(prompt_text)
-                if input_tokens is None:
-                    input_tokens = len(prompt_text.split())  # rough fallback
-
+            input_tokens = self._count_prompt_tokens(user_input)
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
             self.history.append({
@@ -217,37 +254,44 @@ class ChatEngine:
                 "error": error,
             }
 
-            # Save to database — inline, tree-aware
-            if self.current_conversation_id:
-                # Lazy conversation creation (should already exist, but safety net)
-                if not self.current_conversation_id:
-                    title = " ".join(user_input.split()[:5]) + "..."
-                    self.current_conversation_id = self.chat_db.create_conversation(title)
+            self._persist_exchange(user_input, full_text, input_tokens, tokens,
+                                   round(tps, 1), finish_reason or "stop")
 
-                # Save user message
-                user_msg_id = self.chat_db.add_message(
-                    conversation_id=self.current_conversation_id,
-                    role="user",
-                    content=user_input,
-                    parent_message_id=self.current_parent_message_id,
-                )
+    def _persist_exchange(self, user_input, full_text, input_tokens,
+                          output_tokens, tps, finish_reason):
+        """Write the user+assistant pair to the database, tree-aware.
 
-                # Save assistant message (points to user message)
-                assistant_msg_id = self.chat_db.add_message(
-                    conversation_id=self.current_conversation_id,
-                    role="assistant",
-                    content=full_text,
-                    parent_message_id=user_msg_id,
-                )
+        Saves even when the conversation wasn't pre-created (safety net), and
+        records the new message ids in ``last_stats`` so the UI can refresh and
+        focus the active branch.
+        """
+        if self.chat_db is None:
+            return
+        try:
+            if self.current_conversation_id is None:
+                title = " ".join(user_input.split()[:6]).strip() or "New chat"
+                self.current_conversation_id = self.chat_db.create_conversation(title)
+                self._needs_title = True
 
-                # Save stats for assistant
-                self.chat_db.add_message_stats(
-                    assistant_msg_id,
-                    input_tokens=input_tokens,
-                    output_tokens=tokens,
-                    tps=round(tps, 1),
-                    finish_reason=finish_reason or "stop",
-                )
+            user_msg_id = self.chat_db.add_message(
+                conversation_id=self.current_conversation_id,
+                role="user", content=user_input,
+                parent_message_id=self.current_parent_message_id,
+            )
+            assistant_msg_id = self.chat_db.add_message(
+                conversation_id=self.current_conversation_id,
+                role="assistant", content=full_text,
+                parent_message_id=user_msg_id,
+            )
+            self.chat_db.add_message_stats(
+                assistant_msg_id,
+                input_tokens=input_tokens, output_tokens=output_tokens,
+                tps=tps, finish_reason=finish_reason,
+            )
+            self.current_parent_message_id = assistant_msg_id
 
-                # Update pointer — active branch tip is now the assistant reply
-                self.current_parent_message_id = assistant_msg_id
+            self.last_stats["conversation_id"] = self.current_conversation_id
+            self.last_stats["user_msg_id"] = user_msg_id
+            self.last_stats["assistant_msg_id"] = assistant_msg_id
+        except Exception as exc:  # never let a DB hiccup crash generation
+            self.last_stats["db_error"] = str(exc)
