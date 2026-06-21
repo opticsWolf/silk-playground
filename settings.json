@@ -1,0 +1,26 @@
+{
+  "model_path_history": [
+    "D:/AI-Software/Hugging_Face_Models/Abhiray/Qwen3.5-4B-Python-Coder-GGUF/Qwen3.5-4B-Python-Coder-Q8_0.gguf",
+    "D:/AI-Software/Hugging_Face_Models/bartowski/cerebras_Qwen3-Coder-REAP-25B-A3B-GGUF/cerebras_Qwen3-Coder-REAP-25B-A3B-Q4_K_S.gguf"
+  ],
+  "loader_params": {
+    "n_ctx": 32768,
+    "n_batch": 512,
+    "n_threads": 16,
+    "n_gpu_layers": 32,
+    "seed": -1,
+    "use_mlock": false,
+    "use_mmap": true,
+    "cache_capacity_bytes": 2147483648
+  },
+  "generation_params": {
+    "temperature": 0.85,
+    "top_p": 0.95,
+    "top_k": 20,
+    "repeat_penalty": 1.0,
+    "max_tokens": 8192,
+    "stop": [],
+    "seed": -1
+  },
+  "system_prompt": ""
+}
