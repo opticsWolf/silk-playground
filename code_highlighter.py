@@ -70,6 +70,13 @@ class CodeHighlighter:
             tokens = [(carthamin.Token.Text, code)]
 
         for token_type, text in tokens:
+            # Line breaks are owned by the block layout (``_insert_code`` calls
+            # ``insertBlock`` between lines), so drop any newline characters the
+            # lexer emits as trailing tokens — otherwise each one spawns a
+            # duplicate empty block and the code renders double-spaced.
+            text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "")
+            if not text:
+                continue
             fmt = self._code_char_fmt()
             attrs = self._style.style_for_token(token_type)
             if attrs:

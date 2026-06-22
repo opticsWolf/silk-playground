@@ -3,8 +3,8 @@
 
 Every message is a node in a tree via ``parent_message_id``.  A
 "conversation" is just a container (folder) for one message tree.
-A linear chat is a root→leaf path; branching happens when multiple
-messages share the same parent.
+A linear chat is a root->leaf path; branching happens when several
+messages share the same parent (e.g. a regeneration forks a sibling).
 
 Schema:
   conversations : id, name, created_at
@@ -15,7 +15,16 @@ The database is shared between the GUI thread (reads, when browsing the tree)
 and the generation worker thread (writes, when a turn finishes), so every
 operation is guarded by a re-entrant lock and the connection is opened in
 WAL mode with ``check_same_thread=False``.  Tables are created with
-``IF NOT EXISTS`` — an existing log is **never** dropped.
+``IF NOT EXISTS`` -- an existing log is **never** dropped.
+
+Branching helpers (added for the tree dock)
+-------------------------------------------
+* ``get_children``        - direct children of a node (the fork candidates)
+* ``count_messages``      - total nodes in a conversation
+* ``count_branches``      - number of leaves == number of distinct branches
+* ``branch_layout``       - the whole tree resolved into UI-ready rows with a
+                            stable ``branch_index`` per node, computed in one
+                            pass so the dock does not have to re-derive it.
 """
 import sqlite3
 import threading
@@ -176,6 +185,34 @@ class ChatDB:
         msg = self.get_message(message_id)
         return msg["parent_message_id"] if msg else None
 
+    def get_children(self, message_id: int | None, conversation_id: int | None = None) -> list[dict]:
+        """Direct children of *message_id* (or the roots when ``message_id`` is None).
+
+        When asking for roots (``message_id is None``) a ``conversation_id`` must
+        be supplied so we don't mix trees from different conversations.
+        """
+        with self._lock:
+            conn = self._connect()
+            if message_id is None:
+                rows = conn.execute(
+                    """SELECT m.*, ms.input_tokens, ms.output_tokens, ms.tps, ms.finish_reason
+                       FROM messages m
+                       LEFT JOIN message_stats ms ON m.id = ms.message_id
+                       WHERE m.parent_message_id IS NULL AND m.conversation_id = ?
+                       ORDER BY m.id""",
+                    (conversation_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT m.*, ms.input_tokens, ms.output_tokens, ms.tps, ms.finish_reason
+                       FROM messages m
+                       LEFT JOIN message_stats ms ON m.id = ms.message_id
+                       WHERE m.parent_message_id = ?
+                       ORDER BY m.id""",
+                    (message_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
     def get_messages(self, conversation_id: int) -> list[dict]:
         with self._lock:
             rows = self._connect().execute(
@@ -190,6 +227,99 @@ class ChatDB:
 
     def get_message_tree(self, conversation_id: int) -> list[dict]:
         return self.get_messages(conversation_id)
+
+    # ── Counting / branch shape ──────────────────────────────────────────
+
+    def count_messages(self, conversation_id: int) -> int:
+        with self._lock:
+            row = self._connect().execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def count_branches(self, conversation_id: int) -> int:
+        """Number of leaves == number of distinct root->leaf branches.
+
+        A conversation with no forks has exactly one leaf (one branch).
+        """
+        with self._lock:
+            row = self._connect().execute(
+                """SELECT COUNT(*) FROM messages m
+                   WHERE m.conversation_id = ?
+                     AND m.id NOT IN (
+                         SELECT DISTINCT parent_message_id FROM messages
+                         WHERE parent_message_id IS NOT NULL
+                           AND conversation_id = ?)""",
+                (conversation_id, conversation_id),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def branch_layout(self, conversation_id: int) -> list[dict]:
+        """Resolve a conversation's tree into UI-ready rows in one pass.
+
+        Returns a flat list of dicts (one per message) in display order. Each
+        row carries the original message fields plus:
+
+          depth          - UI nesting depth (linear continuations keep the same
+                           depth; each fork increases it by one)
+          branch_index   - a stable integer id for the branch the node lives on.
+                           The main spine is 0; every fork mints a new index.
+          is_branch_point- True when this node has more than one child (the
+                           place where alternatives diverge)
+          child_count    - number of direct children
+          ui_parent_id   - id of the node this row should nest under in the tree
+                           widget, or None for a top-level (conversation child)
+
+        The traversal mirrors the dock's own "linear runs stay flat, forks
+        nest" rule, but lives here so storage and presentation agree on the
+        branch numbering.
+        """
+        messages = self.get_messages(conversation_id)
+        if not messages:
+            return []
+
+        lookup = {m["id"]: m for m in messages}
+        children: dict[int | None, list[int]] = {}
+        for m in messages:
+            children.setdefault(m.get("parent_message_id"), []).append(m["id"])
+        for pid in children:
+            children[pid].sort()
+
+        rows: list[dict] = []
+        counter = {"next": 0}  # mutable closure cell for the branch id generator
+
+        def walk(msg_id, depth, branch_index, ui_parent_id):
+            msg = lookup[msg_id]
+            child_ids = children.get(msg_id, [])
+            row = dict(msg)
+            row["depth"] = depth
+            row["branch_index"] = branch_index
+            row["is_branch_point"] = len(child_ids) > 1
+            row["child_count"] = len(child_ids)
+            row["ui_parent_id"] = ui_parent_id
+            rows.append(row)
+
+            if not child_ids:
+                return
+            # First child continues this branch at the same depth/level.
+            walk(child_ids[0], depth, branch_index, ui_parent_id)
+            # Extra children fork: new branch id, nested under this node.
+            for fork_id in child_ids[1:]:
+                counter["next"] += 1
+                walk(fork_id, depth + 1, counter["next"], msg_id)
+
+        root_ids = children.get(None, [])
+        # Roots whose parent simply isn't in this conversation also count.
+        root_ids += [
+            m["id"] for m in messages
+            if m.get("parent_message_id") is not None
+            and m.get("parent_message_id") not in lookup
+        ]
+        root_ids = sorted(set(root_ids))
+        for rid in root_ids:
+            walk(rid, 0, 0, None)
+        return rows
 
     # ── Path loading (recursive CTE) ────────────────────────────────────
 
@@ -273,6 +403,10 @@ class ChatDB:
                 "tokens": msg.get("output_tokens"),
                 "tokens_per_sec": msg.get("tps"),
                 "finish_reason": msg.get("finish_reason"),
+                # Tree identity is preserved so the UI can map a loaded turn
+                # straight back to its node.
+                "message_id": msg.get("id"),
+                "conversation_id": msg.get("conversation_id"),
             })
         return history
 

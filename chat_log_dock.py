@@ -1,36 +1,285 @@
 # chat_log_dock.py
-"""Right-side dock: tree view for browsing conversations and their message trees.
+"""Right-side dock: browse branching conversations as a colour-coded tree.
 
-Shows all saved conversations (flat list).  Each conversation expands to show
-its messages as a nested tree driven by ``parent_message_id``.  Every message
-node carries a child node holding its *full* text, so a long reply can be read
-in place by expanding it.
+Layout
+------
+    +-----------------------------------------------+
+    |  Conversation Log                        [+]  |
+    +-----------------------------------------------+
+    |  tree of conversations / message branches     |
+    |  (each node shows ~3 lines of preview text,    |
+    |   colour-tinted by which branch it lives on)   |
+    +-----------------------------------------------+
+    |  Preview    [ Selected message v ]            |
+    |  full text of the selection, with code blocks  |
+    |  syntax-highlighted                            |
+    +-----------------------------------------------+
+    |            [ Load Selected ] [ Delete ]        |
+    +-----------------------------------------------+
 
-Refreshing the tree preserves the current expansion, selection and scroll
-position, so saving a new turn never collapses what you were looking at.
+Branching
+---------
+The tree is driven by ``parent_message_id``.  Linear runs stay flat; every
+fork (a node with more than one child, e.g. a regeneration) nests its
+alternative branches and mints a new branch colour.  ``ChatDB.branch_layout``
+does the heavy lifting so storage and presentation agree on the numbering.
+
+* Each message node carries a coloured **left accent bar** + a faint **full-row
+  tint** in its branch colour, so a glance shows which turns belong together.
+* Fork points get a ``branch`` badge announcing how many alternatives diverge.
+
+Only ~3 lines of preview live in the tree; the **full text** of whatever is
+selected is shown in the preview pane at the bottom, where the user can switch
+between *just the selected message* and *the whole conversation path* leading
+to it.  Code fences are syntax-highlighted there.
+
+Refreshing the tree preserves expansion, selection and scroll position, so
+saving a new turn never collapses what you were looking at.
 """
 from datetime import datetime
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QLabel, QTreeWidget, QTreeWidgetItem,
-    QPushButton, QHBoxLayout, QMessageBox, QMenu, QApplication,
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTreeWidget, QTreeWidgetItem,
+    QPushButton, QMessageBox, QMenu, QApplication, QStyledItemDelegate,
+    QStyle, QSplitter, QTextEdit, QComboBox,
 )
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QRect, QSize
+from PySide6.QtGui import (
+    QColor, QFont, QFontMetrics, QTextCursor, QTextCharFormat, QTextBlockFormat,
+)
 
 from chat_db import ChatDB
 
+# Code highlighting in the preview pane is optional; degrade gracefully.
+try:
+    from code_highlighter import CodeHighlighter
+except Exception:  # pragma: no cover - missing optional dependency
+    CodeHighlighter = None
+
+
+# ── Roles ────────────────────────────────────────────────────────────────
 USER_DISPLAY = "\U0001f991 You"
 ASSISTANT_DISPLAY = "\U0001f916 Assistant"
 SYSTEM_DISPLAY = "\u2699\ufe0f System"
 USER_COLOR = "#2d7dd2"
 ASSISTANT_COLOR = "#3aa657"
 SYSTEM_COLOR = "#8a8f98"
-CONTENT_COLOR = "#555555"
+MUTED_COLOR = "#8b8f98"
 
+# ── Branch colours ─────────────────────────────────────────────────────────
+# Branch 0 is the calm "spine"; every fork picks a vivid colour so alternatives
+# pop out of the tree.
+_SPINE_COLOR = "#5b6b7b"
+_FORK_PALETTE = (
+    "#e67e22", "#9b59b6", "#16a085", "#e84393",
+    "#f1c40f", "#1abc9c", "#e74c3c", "#2d7dd2",
+)
+CONV_ACCENT = "#7a8290"          # left bar for conversation (folder) rows
+CONV_ROW_TINT = QColor(128, 128, 128, 30)
+FORK_BADGE_COLOR = "#e67e22"
+
+
+def branch_color(index: int) -> QColor:
+    if not index:
+        return QColor(_SPINE_COLOR)
+    return QColor(_FORK_PALETTE[(index - 1) % len(_FORK_PALETTE)])
+
+
+def _role_style(role: str):
+    if role == "user":
+        return USER_DISPLAY, USER_COLOR
+    if role == "assistant":
+        return ASSISTANT_DISPLAY, ASSISTANT_COLOR
+    return SYSTEM_DISPLAY, SYSTEM_COLOR
+
+
+# ── Custom tree widget: full-row branch tint ───────────────────────────────
+
+class BranchTreeWidget(QTreeWidget):
+    """QTreeWidget that paints a faint full-row background in each node's
+    branch colour, so a whole branch reads as one coloured stripe (the gutter
+    included, which the per-item delegate cannot reach)."""
+
+    def drawRow(self, painter, option, index):
+        tag = index.data(Qt.UserRole) or {}
+        selected = bool(option.state & QStyle.State_Selected)
+        if not selected:
+            t = tag.get("type")
+            if t == "conversation":
+                painter.fillRect(option.rect, CONV_ROW_TINT)
+            elif t == "message":
+                tint = branch_color(tag.get("branch_index", 0))
+                tint.setAlpha(30)
+                painter.fillRect(option.rect, tint)
+        super().drawRow(painter, option, index)
+
+
+# ── Custom delegate: colourful multi-line node rendering ────────────────────
+
+class BranchItemDelegate(QStyledItemDelegate):
+    """Renders each node as a coloured header line plus ~3 preview lines,
+    with a branch-coloured accent bar and a fork badge at branch points."""
+
+    PAD_TOP = 6
+    PAD_BOTTOM = 6
+    GAP = 3
+    ACCENT_W = 4
+    TEXT_GAP = 8           # space between accent bar and text
+    MSG_PREVIEW_LINES = 3
+    CONV_PREVIEW_LINES = 2
+
+    def __init__(self, tree: QTreeWidget):
+        super().__init__(tree)
+        self.tree = tree
+        base = tree.font()
+        self.header_font = QFont(base)
+        self.header_font.setBold(True)
+        self.preview_font = QFont(base)
+        self.preview_font.setPointSizeF(max(7.0, base.pointSizeF() - 1.0))
+        self.badge_font = QFont(base)
+        self.badge_font.setBold(True)
+        self.badge_font.setPointSizeF(max(7.0, base.pointSizeF() - 1.0))
+        self._hfm = QFontMetrics(self.header_font)
+        self._pfm = QFontMetrics(self.preview_font)
+        self._bfm = QFontMetrics(self.badge_font)
+
+    # -- sizing ----------------------------------------------------------
+
+    def sizeHint(self, option, index):
+        tag = index.data(Qt.UserRole) or {}
+        lines = (self.CONV_PREVIEW_LINES if tag.get("type") == "conversation"
+                 else self.MSG_PREVIEW_LINES)
+        h = (self.PAD_TOP + self._hfm.height() + self.GAP
+             + lines * self._pfm.lineSpacing() + self.PAD_BOTTOM)
+        return QSize(option.rect.width() if option.rect.width() > 0 else 240, h)
+
+    # -- painting --------------------------------------------------------
+
+    def paint(self, painter, option, index):
+        tag = index.data(Qt.UserRole) or {}
+        painter.save()
+        rect = option.rect
+        selected = bool(option.state & QStyle.State_Selected)
+
+        if selected:
+            painter.fillRect(rect, option.palette.highlight())
+
+        # Accent bar (branch colour for messages, neutral for conversations)
+        if tag.get("type") == "conversation":
+            accent = QColor(CONV_ACCENT)
+        else:
+            accent = branch_color(tag.get("branch_index", 0))
+        painter.fillRect(
+            QRect(rect.left() + 3, rect.top() + 4,
+                  self.ACCENT_W, rect.height() - 8),
+            accent,
+        )
+
+        text_x = rect.left() + 3 + self.ACCENT_W + self.TEXT_GAP
+        text_w = max(20, rect.right() - text_x - 8)
+        y = rect.top() + self.PAD_TOP
+
+        text_color = (option.palette.highlightedText().color()
+                      if selected else None)
+
+        if tag.get("type") == "conversation":
+            self._paint_conversation(painter, tag, text_x, y, text_w, text_color)
+        else:
+            self._paint_message(painter, tag, rect, text_x, y, text_w,
+                                 text_color, selected)
+        painter.restore()
+
+    def _paint_message(self, painter, tag, rect, text_x, y, text_w,
+                       sel_color, selected):
+        role = tag.get("role", "assistant")
+        _, role_color = _role_style(role)
+        header_color = sel_color or QColor(role_color)
+
+        # Fork badge sits at the far right of the header line.
+        badge_w = 0
+        if tag.get("is_branch_point"):
+            badge = f"\u2442 {tag.get('child_count', 2)} branches"
+            badge_w = self._bfm.horizontalAdvance(badge) + 6
+            painter.setFont(self.badge_font)
+            painter.setPen(sel_color or QColor(FORK_BADGE_COLOR))
+            painter.drawText(
+                QRect(rect.right() - badge_w - 8, y, badge_w, self._hfm.height()),
+                Qt.AlignRight | Qt.AlignVCenter, badge,
+            )
+
+        painter.setFont(self.header_font)
+        painter.setPen(header_color)
+        painter.drawText(
+            QRect(text_x, y, text_w - badge_w, self._hfm.height()),
+            Qt.AlignLeft | Qt.AlignVCenter, tag.get("header", ""),
+        )
+
+        y += self._hfm.height() + self.GAP
+        preview_color = sel_color or QColor(MUTED_COLOR)
+        painter.setFont(self.preview_font)
+        painter.setPen(preview_color)
+        for line in self._wrap(tag.get("preview", ""), self._pfm, text_w,
+                               self.MSG_PREVIEW_LINES):
+            painter.drawText(QRect(text_x, y, text_w, self._pfm.height()),
+                             Qt.AlignLeft | Qt.AlignVCenter, line)
+            y += self._pfm.lineSpacing()
+
+    def _paint_conversation(self, painter, tag, text_x, y, text_w, sel_color):
+        painter.setFont(self.header_font)
+        painter.setPen(sel_color or QColor("#cfd6e0") if sel_color else QColor("#444b54"))
+        # name (strong)
+        painter.setPen(sel_color or QColor("#3b4654"))
+        painter.drawText(
+            QRect(text_x, y, text_w, self._hfm.height()),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            self._hfm.elidedText(tag.get("name", ""), Qt.ElideRight, text_w),
+        )
+        y += self._hfm.height() + self.GAP
+
+        painter.setFont(self.preview_font)
+        painter.setPen(sel_color or QColor(MUTED_COLOR))
+        # subtitle: created · N msgs · B branches
+        painter.drawText(QRect(text_x, y, text_w, self._pfm.height()),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         self._pfm.elidedText(tag.get("subtitle", ""),
+                                              Qt.ElideRight, text_w))
+        y += self._pfm.lineSpacing()
+        # one preview line of the opening message
+        painter.drawText(QRect(text_x, y, text_w, self._pfm.height()),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         self._pfm.elidedText(tag.get("preview", ""),
+                                              Qt.ElideRight, text_w))
+
+    @staticmethod
+    def _wrap(text: str, fm: QFontMetrics, width: int, max_lines: int):
+        """Collapse whitespace and word-wrap *text* to at most *max_lines*,
+        eliding the last line if more remains."""
+        text = " ".join((text or "").split())
+        if not text:
+            return []
+        words = text.split(" ")
+        lines, cur, i = [], "", 0
+        while i < len(words):
+            trial = words[i] if not cur else cur + " " + words[i]
+            if not cur or fm.horizontalAdvance(trial) <= width:
+                cur, i = trial, i + 1
+            else:
+                lines.append(cur)
+                cur = ""
+                if len(lines) == max_lines:
+                    break
+        if cur and len(lines) < max_lines:
+            lines.append(cur)
+            i = len(words)
+        if i < len(words) and lines:                 # truncated
+            lines[-1] = lines[-1] + " \u2026"
+        return [fm.elidedText(ln, Qt.ElideRight, width) for ln in lines]
+
+
+# ── Dock ────────────────────────────────────────────────────────────────
 
 class ChatLogDock(QWidget):
-    """Tree view widget for browsing and loading conversations with message trees."""
+    """Tree view for browsing and loading branching conversations."""
 
     def __init__(self, parent=None, chat_db: ChatDB | None = None):
         super().__init__(parent)
@@ -42,21 +291,54 @@ class ChatLogDock(QWidget):
 
         header = QHBoxLayout()
         header.addWidget(QLabel("<b>Conversation Log</b>"))
+        header.addStretch(1)
         self.new_btn = QPushButton("+")
         self.new_btn.setFixedSize(28, 28)
         self.new_btn.setToolTip("New conversation")
         self.new_btn.clicked.connect(self._create_new_conversation)
-        header.addWidget(self.new_btn, alignment=Qt.AlignRight)
+        header.addWidget(self.new_btn)
         layout.addLayout(header)
 
-        self.tree = QTreeWidget()
+        # Splitter: tree on top, preview pane below.
+        splitter = QSplitter(Qt.Vertical)
+
+        self.tree = BranchTreeWidget()
         self.tree.setHeaderHidden(True)
-        self.tree.setWordWrap(True)
+        self.tree.setWordWrap(False)               # delegate handles wrapping
+        self.tree.setUniformRowHeights(False)
+        self.tree.setIndentation(18)
         self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.setItemDelegate(BranchItemDelegate(self.tree))
         self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self.tree.currentItemChanged.connect(lambda *_: self._update_preview())
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
-        layout.addWidget(self.tree, 1)
+        splitter.addWidget(self.tree)
+
+        # Preview pane
+        preview_box = QWidget()
+        pv = QVBoxLayout(preview_box)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.setSpacing(2)
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel("<b>Preview</b>"))
+        prow.addStretch(1)
+        self.preview_mode = QComboBox()
+        self.preview_mode.addItems(["Selected message", "Full conversation"])
+        self.preview_mode.setToolTip(
+            "Show only the selected message, or the whole path leading to it")
+        self.preview_mode.currentIndexChanged.connect(lambda *_: self._update_preview())
+        prow.addWidget(self.preview_mode)
+        pv.addLayout(prow)
+        self.preview = QTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setLineWrapMode(QTextEdit.WidgetWidth)
+        pv.addWidget(self.preview, 1)
+        splitter.addWidget(preview_box)
+
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        layout.addWidget(splitter, 1)
 
         btn_layout = QHBoxLayout()
         self.load_btn = QPushButton("Load Selected")
@@ -77,11 +359,24 @@ class ChatLogDock(QWidget):
         except (ValueError, TypeError):
             return ""
 
+    @staticmethod
+    def _stats_text(input_tokens=None, output_tokens=None, tps=None) -> str:
+        parts = []
+        if input_tokens is not None:
+            parts.append(f"{input_tokens} in")
+        if output_tokens is not None:
+            parts.append(f"{output_tokens} out")
+        if tps is not None:
+            try:
+                parts.append(f"{float(tps):.1f} tok/s")
+            except (TypeError, ValueError):
+                pass
+        return " · ".join(parts)
+
     # ── Expansion / selection state preservation ─────────────────────────
 
     @staticmethod
     def _item_key(tag):
-        """Stable identity for an item across rebuilds (or None)."""
         if not tag:
             return None
         t = tag.get("type")
@@ -89,8 +384,6 @@ class ChatLogDock(QWidget):
             return ("conv", tag["conv_id"])
         if t == "message":
             return ("msg", tag["message_id"])
-        if t == "content":
-            return ("content", tag["message_id"])
         return None
 
     def _walk_items(self):
@@ -132,109 +425,176 @@ class ChatLogDock(QWidget):
         expanded, selected, scroll = (
             self._snapshot_state() if preserve else (set(), None, 0))
 
+        self.tree.blockSignals(True)
         self.tree.clear()
-        for conv in sorted(self.chat_db.list_conversations(), key=lambda c: c["created_at"]):
-            conv_item = self._create_conv_item(conv)
-            self._add_message_tree(conv_item, conv["id"])
+        for conv in sorted(self.chat_db.list_conversations(),
+                           key=lambda c: c["created_at"]):
+            layout_rows = self.chat_db.branch_layout(conv["id"])
+            conv_item = self._create_conv_item(conv, layout_rows)
+            self._add_message_tree(conv_item, layout_rows)
             self.tree.addTopLevelItem(conv_item)
 
         if preserve:
             self._restore_state(expanded, selected, scroll)
+        self.tree.blockSignals(False)
+        self._update_preview()
 
-    def _create_conv_item(self, conv: dict) -> QTreeWidgetItem:
-        name = conv["name"] or f"Conversation {conv['id']}"
-        # Keep the displayed name to a single tidy line.
-        name = " ".join(str(name).split())
-        if len(name) > 80:
-            name = name[:79] + "…"
+    def _create_conv_item(self, conv: dict, layout_rows: list) -> QTreeWidgetItem:
+        name = " ".join(str(conv["name"] or f"Conversation {conv['id']}").split())
         created = self._format_timestamp(conv.get("created_at", ""))
-        display = f"{name}  ({created})" if created else name
-        item = QTreeWidgetItem([display])
-        item.setData(0, Qt.UserRole, {"type": "conversation", "conv_id": conv["id"]})
+        msg_count = len(layout_rows)
+        branch_count = sum(1 for r in layout_rows if r.get("child_count", 0) == 0) or (
+            1 if msg_count else 0)
+        bits = []
+        if created:
+            bits.append(created)
+        bits.append(f"{msg_count} msg" + ("s" if msg_count != 1 else ""))
+        if branch_count > 1:
+            bits.append(f"{branch_count} branches")
+        subtitle = "  ·  ".join(bits)
+
+        # Opening message preview (first root message).
+        first = next((r for r in layout_rows if r.get("ui_parent_id") is None), None)
+        preview = " ".join((first.get("content", "") if first else "").split())
+
+        item = QTreeWidgetItem()
+        item.setData(0, Qt.UserRole, {
+            "type": "conversation",
+            "conv_id": conv["id"],
+            "name": name,
+            "subtitle": subtitle,
+            "preview": preview,
+        })
         return item
 
-    def _add_message_tree(self, parent_item: QTreeWidgetItem, conversation_id: int):
-        """Build the message tree: linear runs stay flat, forks nest."""
-        messages = self.chat_db.get_message_tree(conversation_id)
-        if not messages:
+    def _add_message_tree(self, conv_item: QTreeWidgetItem, layout_rows: list):
+        """Build message nodes from the DB's resolved branch layout.
+
+        ``ui_parent_id`` says which message a node nests under (None == directly
+        under the conversation), so we just map ids to created tree items.
+        """
+        if not layout_rows:
             return
+        item_by_id: dict[int, QTreeWidgetItem] = {}
+        for row in layout_rows:
+            msg_item = self._create_message_item(row)
+            item_by_id[row["id"]] = msg_item
+            parent_id = row.get("ui_parent_id")
+            if parent_id is None or parent_id not in item_by_id:
+                conv_item.addChild(msg_item)
+            else:
+                item_by_id[parent_id].addChild(msg_item)
 
-        msg_lookup = {msg["id"]: msg for msg in messages}
-        children_map: dict[int, list[int]] = {}
-        for msg in messages:
-            children_map.setdefault(msg.get("parent_message_id"), []).append(msg["id"])
-        for pid in children_map:
-            children_map[pid].sort()
+    def _create_message_item(self, row: dict) -> QTreeWidgetItem:
+        role = row["role"]
+        icon, _ = _role_style(role)
+        ts = self._format_timestamp(row.get("timestamp", ""))
+        stats = self._stats_text(row.get("input_tokens"),
+                                 row.get("output_tokens"), row.get("tps"))
+        header = f"{icon}    {ts}" + (f"    {stats}" if stats else "")
+        preview = " ".join((row.get("content", "") or "").split())
 
-        def build_branch(ui_parent: QTreeWidgetItem, msg_id: int):
-            msg = msg_lookup[msg_id]
-            msg_item = self._create_message_item(msg)
-            ui_parent.addChild(msg_item)
-            self._add_full_content_child(msg_item, msg)  # full text, expandable
-
-            child_ids = children_map.get(msg_id, [])
-            if not child_ids:
-                return
-            build_branch(ui_parent, child_ids[0])         # linear continuation, same level
-            for fork_id in child_ids[1:]:                 # forks nest inside this message
-                build_branch(msg_item, fork_id)
-
-        root_ids = [
-            mid for mid in msg_lookup
-            if msg_lookup[mid]["parent_message_id"] not in msg_lookup
-        ]
-        root_ids.sort()
-        for root_id in root_ids:
-            build_branch(parent_item, root_id)
-
-    def _create_message_item(self, msg: dict) -> QTreeWidgetItem:
-        role = msg["role"]
-        if role == "user":
-            icon, color = USER_DISPLAY, USER_COLOR
-        elif role == "assistant":
-            icon, color = ASSISTANT_DISPLAY, ASSISTANT_COLOR
-        else:
-            icon, color = SYSTEM_DISPLAY, SYSTEM_COLOR
-
-        ts = self._format_timestamp(msg.get("timestamp", ""))
-        content = msg.get("content", "")
-        preview = " ".join(content.split())
-        preview = (preview[:117] + "…") if len(preview) > 120 else preview
-
-        stats_parts = []
-        if msg.get("input_tokens") is not None:
-            stats_parts.append(f"{msg['input_tokens']} in")
-        if msg.get("output_tokens") is not None:
-            stats_parts.append(f"{msg['output_tokens']} out")
-        if msg.get("tps") is not None:
-            stats_parts.append(f"{msg['tps']:.1f} tok/s")
-        stats_str = f"   [{', '.join(stats_parts)}]" if stats_parts else ""
-
-        display = f"{icon}  {ts}  \u2500  {preview}{stats_str}"
-        item = QTreeWidgetItem([display])
+        item = QTreeWidgetItem()
         item.setData(0, Qt.UserRole, {
             "type": "message",
-            "message_id": msg["id"],
-            "conversation_id": msg["conversation_id"],
+            "message_id": row["id"],
+            "conversation_id": row["conversation_id"],
             "role": role,
-            "content": content,
+            "header": header,
+            "preview": preview,
+            "content": row.get("content", ""),
+            "branch_index": row.get("branch_index", 0),
+            "is_branch_point": row.get("is_branch_point", False),
+            "child_count": row.get("child_count", 0),
         })
-        item.setForeground(0, QColor(color))
         return item
 
-    def _add_full_content_child(self, msg_item: QTreeWidgetItem, msg: dict):
-        """Nest the message's full text as a readable child node."""
-        content = msg.get("content", "") or "(empty)"
-        child = QTreeWidgetItem([content])
-        child.setData(0, Qt.UserRole, {
-            "type": "content",
-            "message_id": msg["id"],
-            "content": msg.get("content", ""),
-        })
-        child.setForeground(0, QColor(CONTENT_COLOR))
-        child.setToolTip(0, content)
-        child.setFirstColumnSpanned(True)
-        msg_item.addChild(child)
+    # ── Preview pane ─────────────────────────────────────────────────────
+
+    def _update_preview(self):
+        item = self.tree.currentItem()
+        self.preview.clear()
+        if not item:
+            return
+        tag = item.data(0, Qt.UserRole)
+        if not tag:
+            return
+
+        full = self.preview_mode.currentIndex() == 1
+
+        if tag["type"] == "conversation":
+            leaf = self.chat_db.find_leaf_message(tag["conv_id"])
+            if leaf is None:
+                self._render_segments([("system", "(empty conversation)", "", "")])
+                return
+            self._render_segments(self._history_segments(
+                self.chat_db.load_history_path(leaf)))
+            return
+
+        # message node
+        if full:
+            self._render_segments(self._history_segments(
+                self.chat_db.load_history_path(tag["message_id"])))
+        else:
+            msg = self.chat_db.get_message(tag["message_id"]) or {}
+            st = self.chat_db.get_message_stats(tag["message_id"]) or {}
+            seg = (
+                msg.get("role", tag.get("role", "assistant")),
+                msg.get("content", tag.get("content", "")),
+                self._format_timestamp(msg.get("timestamp", "")),
+                self._stats_text(st.get("input_tokens"),
+                                 st.get("output_tokens"), st.get("tps")),
+            )
+            self._render_segments([seg])
+
+    def _history_segments(self, history: list) -> list:
+        segs = []
+        for m in history:
+            segs.append((
+                m.get("role", "assistant"),
+                m.get("content", ""),
+                self._format_timestamp(m.get("timestamp", "")),
+                self._stats_text(None, m.get("tokens"), m.get("tokens_per_sec")),
+            ))
+        return segs
+
+    def _render_segments(self, segments: list):
+        """Render (role, content, ts, stats) tuples into the preview pane with
+        code-block syntax highlighting."""
+        doc = self.preview.document()
+        cursor = QTextCursor(doc)
+        first = True
+        for role, content, ts, stats in segments:
+            if not first:
+                cursor.insertBlock(QTextBlockFormat())   # spacer
+            first = False
+            self._insert_header(cursor, role, ts, stats)
+            self._insert_body(cursor, content or "")
+        self.preview.moveCursor(QTextCursor.Start)
+
+    def _insert_header(self, cursor: QTextCursor, role: str, ts: str, stats: str):
+        icon, color = _role_style(role)
+        cursor.setBlockFormat(QTextBlockFormat())
+        fmt = QTextCharFormat()
+        f = QFont(self.preview.font())
+        f.setBold(True)
+        fmt.setFont(f)
+        fmt.setForeground(QColor(color))
+        label = icon + (f"    {ts}" if ts else "") + (f"    ·    {stats}" if stats else "")
+        cursor.insertText(label, fmt)
+        cursor.insertBlock(QTextBlockFormat())
+
+    def _insert_body(self, cursor: QTextCursor, content: str):
+        # Reset formatting so the header style never bleeds into the body.
+        cursor.setCharFormat(QTextCharFormat())
+        cursor.setBlockFormat(QTextBlockFormat())
+        if CodeHighlighter is not None:
+            try:
+                CodeHighlighter().render(content, cursor)
+                return
+            except Exception:
+                pass
+        cursor.insertText(content)
 
     # ── Focus helpers (after a new exchange) ─────────────────────────────
 
@@ -270,7 +630,6 @@ class ChatLogDock(QWidget):
             self._load_conversation(tag["conv_id"])
         elif tag["type"] == "message":
             self._load_path_to_message(tag["conversation_id"], tag["message_id"])
-        # "content" nodes are read-only; double-click does nothing.
 
     def _on_context_menu(self, pos):
         item = self.tree.itemAt(pos)
@@ -284,23 +643,33 @@ class ChatLogDock(QWidget):
         if tag["type"] == "conversation":
             menu.addAction("Load").triggered.connect(
                 lambda: self._load_conversation(tag["conv_id"]))
+            menu.addAction("Rename").triggered.connect(
+                lambda: self._rename_conversation(tag["conv_id"]))
             menu.addSeparator()
             menu.addAction("Delete").triggered.connect(
                 lambda: self._delete_conversation(tag["conv_id"]))
         elif tag["type"] == "message":
             menu.addAction("Load path to here").triggered.connect(
-                lambda: self._load_path_to_message(tag["conversation_id"], tag["message_id"]))
+                lambda: self._load_path_to_message(
+                    tag["conversation_id"], tag["message_id"]))
             menu.addSeparator()
             menu.addAction("Copy content").triggered.connect(
                 lambda: self._copy_message_content(tag.get("content", "")))
-        elif tag["type"] == "content":
-            menu.addAction("Copy content").triggered.connect(
-                lambda: self._copy_message_content(tag.get("content", "")))
-
         menu.exec(self.tree.mapToGlobal(pos))
 
     def _copy_message_content(self, content: str):
         QApplication.clipboard().setText(content or "")
+
+    def _rename_conversation(self, conv_id: int):
+        from PySide6.QtWidgets import QInputDialog
+        conv = self.chat_db.get_conversation(conv_id)
+        if not conv:
+            return
+        name, ok = QInputDialog.getText(
+            self, "Rename Conversation", "Name:", text=conv["name"])
+        if ok and name.strip():
+            self.chat_db.rename_conversation(conv_id, name.strip())
+            self._populate_tree()
 
     # ── Actions ──────────────────────────────────────────────────────────
 
@@ -310,7 +679,7 @@ class ChatLogDock(QWidget):
         self._populate_tree()
         self._load_conversation(conv_id)
         mw = self._get_main_window()
-        if mw is not None:
+        if mw is not None and hasattr(mw, "engine"):
             mw.engine._needs_title = True  # auto-title after its first exchange
 
     def _delete_conversation(self, conv_id: int):
@@ -339,14 +708,8 @@ class ChatLogDock(QWidget):
             return
         if tag["type"] == "conversation":
             self._load_conversation(tag["conv_id"])
-        elif tag["type"] in ("message", "content"):
-            self._load_path_to_message(tag["conversation_id"] if "conversation_id" in tag
-                                       else self._conv_of_message(tag["message_id"]),
-                                       tag["message_id"])
-
-    def _conv_of_message(self, message_id):
-        msg = self.chat_db.get_message(message_id)
-        return msg["conversation_id"] if msg else None
+        elif tag["type"] == "message":
+            self._load_path_to_message(tag["conversation_id"], tag["message_id"])
 
     def _delete_selected(self):
         current = self.tree.currentItem()
@@ -369,8 +732,6 @@ class ChatLogDock(QWidget):
 
     def _load_conversation(self, conv_id: int):
         """Load the full path to the latest message in a conversation."""
-        import sys
-        print(f"[DEBUG dock] _load_conversation({conv_id})", file=sys.stderr)
         conv = self.chat_db.get_conversation(conv_id)
         if not conv:
             return
@@ -380,7 +741,6 @@ class ChatLogDock(QWidget):
             return
 
         history = self.chat_db.load_conversation(conv_id)
-        print(f"[DEBUG dock] loaded {len(history)} messages from DB", file=sys.stderr)
         mw.engine.history = history
         mw.engine.current_conversation_id = conv_id
         mw.engine.current_parent_message_id = self.chat_db.find_leaf_message(conv_id)
@@ -396,13 +756,11 @@ class ChatLogDock(QWidget):
 
     def _load_path_to_message(self, conv_id: int, message_id: int):
         """Load the path from root to a specific message (next reply branches here)."""
-        conv = self.chat_db.get_conversation(conv_id) if conv_id else None
         mw = self._get_main_window()
         if not mw or not hasattr(mw, "engine"):
             return
         self.current_conversation_id = conv_id
 
-        # Load the specific root→target path and set engine state
         history = self.chat_db.load_history_path(message_id)
         mw.engine.history = history
         mw.engine.current_conversation_id = conv_id
@@ -422,6 +780,7 @@ class ChatLogDock(QWidget):
 
     def clear(self):
         self.tree.clear()
+        self.preview.clear()
 
     def update_history(self, engine):
         """Rebuild after a new exchange, preserving state and focusing the tip."""
