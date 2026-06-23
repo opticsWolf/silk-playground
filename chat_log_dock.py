@@ -49,6 +49,7 @@ from PySide6.QtGui import (
 )
 
 from chat_db import ChatDB
+import theme
 
 # Code highlighting in the preview pane is optional; degrade gracefully.
 try:
@@ -61,36 +62,29 @@ except Exception:  # pragma: no cover - missing optional dependency
 USER_DISPLAY = "\U0001f991 You"
 ASSISTANT_DISPLAY = "\U0001f916 Assistant"
 SYSTEM_DISPLAY = "\u2699\ufe0f System"
-USER_COLOR = "#2d7dd2"
-ASSISTANT_COLOR = "#3aa657"
-SYSTEM_COLOR = "#8a8f98"
-MUTED_COLOR = "#8b8f98"
+
+_ROLE_DISPLAY = {
+    "user": USER_DISPLAY,
+    "assistant": ASSISTANT_DISPLAY,
+    "system": SYSTEM_DISPLAY,
+}
+
 
 # ── Branch colours ─────────────────────────────────────────────────────────
-# Branch 0 is the calm "spine"; every fork picks a vivid colour so alternatives
-# pop out of the tree.
-_SPINE_COLOR = "#5b6b7b"
-_FORK_PALETTE = (
-    "#e67e22", "#9b59b6", "#16a085", "#e84393",
-    "#f1c40f", "#1abc9c", "#e74c3c", "#2d7dd2",
-)
-CONV_ACCENT = "#7a8290"          # left bar for conversation (folder) rows
-CONV_ROW_TINT = QColor(128, 128, 128, 30)
-FORK_BADGE_COLOR = "#e67e22"
-
+# All colours are resolved live from the active palette (see theme.py) so the
+# tree follows the system light/dark scheme. Branch 0 is the calm neutral
+# "spine"; every fork takes a vivid hue so alternatives pop.
 
 def branch_color(index: int) -> QColor:
-    if not index:
-        return QColor(_SPINE_COLOR)
-    return QColor(_FORK_PALETTE[(index - 1) % len(_FORK_PALETTE)])
+    """Palette-aware branch colour. Kept module-level for backward compatibility."""
+    return theme.branch_color(index)
 
 
 def _role_style(role: str):
-    if role == "user":
-        return USER_DISPLAY, USER_COLOR
-    if role == "assistant":
-        return ASSISTANT_DISPLAY, ASSISTANT_COLOR
-    return SYSTEM_DISPLAY, SYSTEM_COLOR
+    """Return ``(display_label, QColor)`` for a message role, scheme-aware."""
+    display = _ROLE_DISPLAY.get(role, SYSTEM_DISPLAY)
+    key = role if role in ("user", "assistant") else "system"
+    return display, theme.role_color(key)
 
 
 # ── Custom tree widget: full-row branch tint ───────────────────────────────
@@ -106,11 +100,10 @@ class BranchTreeWidget(QTreeWidget):
         if not selected:
             t = tag.get("type")
             if t == "conversation":
-                painter.fillRect(option.rect, CONV_ROW_TINT)
+                painter.fillRect(option.rect, theme.conversation_tint())
             elif t == "message":
-                tint = branch_color(tag.get("branch_index", 0))
-                tint.setAlpha(30)
-                painter.fillRect(option.rect, tint)
+                painter.fillRect(option.rect,
+                                 theme.row_tint(tag.get("branch_index", 0)))
         super().drawRow(painter, option, index)
 
 
@@ -166,7 +159,7 @@ class BranchItemDelegate(QStyledItemDelegate):
 
         # Accent bar (branch colour for messages, neutral for conversations)
         if tag.get("type") == "conversation":
-            accent = QColor(CONV_ACCENT)
+            accent = theme.conversation_accent()
         else:
             accent = branch_color(tag.get("branch_index", 0))
         painter.fillRect(
@@ -201,7 +194,7 @@ class BranchItemDelegate(QStyledItemDelegate):
             badge = f"\u2442 {tag.get('child_count', 2)} branches"
             badge_w = self._bfm.horizontalAdvance(badge) + 6
             painter.setFont(self.badge_font)
-            painter.setPen(sel_color or QColor(FORK_BADGE_COLOR))
+            painter.setPen(sel_color or theme.fork_badge())
             painter.drawText(
                 QRect(rect.right() - badge_w - 8, y, badge_w, self._hfm.height()),
                 Qt.AlignRight | Qt.AlignVCenter, badge,
@@ -215,7 +208,7 @@ class BranchItemDelegate(QStyledItemDelegate):
         )
 
         y += self._hfm.height() + self.GAP
-        preview_color = sel_color or QColor(MUTED_COLOR)
+        preview_color = sel_color or theme.muted_text()
         painter.setFont(self.preview_font)
         painter.setPen(preview_color)
         for line in self._wrap(tag.get("preview", ""), self._pfm, text_w,
@@ -226,9 +219,8 @@ class BranchItemDelegate(QStyledItemDelegate):
 
     def _paint_conversation(self, painter, tag, text_x, y, text_w, sel_color):
         painter.setFont(self.header_font)
-        painter.setPen(sel_color or QColor("#cfd6e0") if sel_color else QColor("#444b54"))
-        # name (strong)
-        painter.setPen(sel_color or QColor("#3b4654"))
+        # name (strong) — primary palette text, or highlightedText when selected
+        painter.setPen(sel_color or theme.text())
         painter.drawText(
             QRect(text_x, y, text_w, self._hfm.height()),
             Qt.AlignLeft | Qt.AlignVCenter,
@@ -237,7 +229,7 @@ class BranchItemDelegate(QStyledItemDelegate):
         y += self._hfm.height() + self.GAP
 
         painter.setFont(self.preview_font)
-        painter.setPen(sel_color or QColor(MUTED_COLOR))
+        painter.setPen(sel_color or theme.muted_text())
         # subtitle: created · N msgs · B branches
         painter.drawText(QRect(text_x, y, text_w, self._pfm.height()),
                          Qt.AlignLeft | Qt.AlignVCenter,

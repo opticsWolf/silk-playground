@@ -17,7 +17,9 @@ from PySide6.QtGui import (
 )
 
 import carthamin
+import theme
 
+# Legacy fallbacks (used only if the palette-aware theme can't be consulted).
 CODE_BG = "#1e1e1e"
 FENCE_COLOR = "#75715e"
 
@@ -36,15 +38,42 @@ class CodeHighlighter:
         self._in_code = False          # are we inside a streaming code block?
         self._buf = ""                 # raw code accumulated so far
         self._lang = "text"            # declared language
-        self._style = carthamin.get_style_by_name("monokai")
+        # Match the syntax theme + backdrop to the active light/dark palette.
+        try:
+            self._style = carthamin.get_style_by_name(theme.code_style_name())
+        except Exception:
+            self._style = carthamin.get_style_by_name("monokai")
+        self._code_bg = theme.code_background()
+        self._fence_color = theme.fence_color()
+        self._mono_font = self._make_mono_font()
         self._block_fmt = self._make_block_fmt()
 
     # ── helpers ──────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _make_mono_font() -> QFont:
+        """A fixed-pitch font that resolves to a real monospace on any platform.
+
+        Seeds from the OS's standard fixed-width font for a native feel and
+        asserts the Monospace style hint + fixed pitch, so even if a named
+        family is missing Qt substitutes another monospace face rather than a
+        proportional default.
+        """
+        try:
+            from PySide6.QtGui import QFontDatabase
+            font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        except Exception:
+            font = QFont("Courier New")
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setFixedPitch(True)
+        if font.pointSizeF() <= 0:
+            font.setPointSizeF(10.0)
+        return font
+
     def _make_block_fmt(self) -> QTextBlockFormat:
         """Block format that paints the full line/paragraph width."""
         fmt = QTextBlockFormat()
-        fmt.setBackground(QColor(CODE_BG))
+        fmt.setBackground(self._code_bg)
         # Slight padding feel: indent the text a few pixels
         fmt.setLeftMargin(6)
         fmt.setRightMargin(6)
@@ -52,15 +81,15 @@ class CodeHighlighter:
         fmt.setBottomMargin(2)
         return fmt
 
-    def _code_char_fmt(self, color: str | None = None) -> QTextCharFormat:
+    def _code_char_fmt(self, color=None) -> QTextCharFormat:
         fmt = QTextCharFormat()
-        fmt.setFont(QFont("Courier New", 10))
-        if color:
-            fmt.setForeground(QColor.fromString(color))
+        fmt.setFont(self._mono_font)
+        if color is not None:
+            fmt.setForeground(color if isinstance(color, QColor) else QColor(color))
         return fmt
 
     def _fence_char_fmt(self) -> QTextCharFormat:
-        return self._code_char_fmt(FENCE_COLOR)
+        return self._code_char_fmt(self._fence_color)
 
     def _insert_code_tokens(self, cursor: QTextCursor, code: str, lang: str) -> None:
         """Lex *code* and insert colourised tokens at cursor."""
@@ -80,8 +109,13 @@ class CodeHighlighter:
             fmt = self._code_char_fmt()
             attrs = self._style.style_for_token(token_type)
             if attrs:
-                if attrs.get("color"):
-                    fmt.setForeground(QColor.fromString(attrs["color"]))
+                col = attrs.get("color")
+                if col:
+                    # Pygments/carthamin yields bare hex ("f8f8f2"); QColor needs
+                    # the leading '#', otherwise the colour silently won't apply.
+                    if not col.startswith("#"):
+                        col = "#" + col
+                    fmt.setForeground(QColor(col))
                 if attrs.get("bold"):
                     f = fmt.font()
                     f.setBold(True)

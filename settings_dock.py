@@ -26,6 +26,7 @@ from config import (
     CTX_SLIDER_CEIL, MAXTOK_SLIDER_CEIL,
 )
 from workers import MetadataWorker
+import theme
 
 
 class SettingsDock(QWidget):
@@ -48,7 +49,6 @@ class SettingsDock(QWidget):
         self._build_generation_params_group(layout)
         self._build_system_prompt_group(layout)
         self._build_action_buttons(layout)
-        self._build_status_label(layout)
         self._build_log_area(layout)
 
         self.load_cached_system_prompt()
@@ -222,21 +222,17 @@ class SettingsDock(QWidget):
         btn_layout.addWidget(self.unload_btn, 1)
         layout.addLayout(btn_layout)
 
-    def _build_status_label(self, layout):
-        self.status_label = QLabel("No model loaded")
-        self.status_label.setWordWrap(True)
-        layout.addWidget(self.status_label)
-
     def _build_log_area(self, layout):
         log_group = QGroupBox("Log")
         log_layout = QVBoxLayout()
         self.log_text = QPlainTextEdit()
         self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(120)
+        self.log_text.setMinimumHeight(120)
         log_layout.addWidget(self.log_text)
         log_group.setLayout(log_layout)
-        layout.addWidget(log_group)
-        layout.addStretch()
+        # Stretch factor 1 (and no trailing addStretch) lets the log grow to
+        # fill whatever vertical space the panel has left.
+        layout.addWidget(log_group, 1)
 
     # ── Loading-state gating (called by MainWindow) ──────────────────────
 
@@ -395,9 +391,10 @@ class SettingsDock(QWidget):
         line2 = " · ".join(details)
 
         html = line1
+        muted = theme.muted_text().name()
         if name and (not arch or name.lower() != arch.lower()):
-            html += f'<br><span style="color:#555;">{escape(name)}</span>'
-        html += f'<br><span style="color:#555;">{line2}</span>'
+            html += f'<br><span style="color:{muted};">{escape(name)}</span>'
+        html += f'<br><span style="color:{muted};">{line2}</span>'
         self.detected_label.setText(html)
 
         # Apply detected limits to the sliders (raise maxima, clamp if needed).
@@ -416,7 +413,8 @@ class SettingsDock(QWidget):
     def _on_metadata_failed(self, path, message):
         if path != self._pending_path:
             return
-        self.detected_label.setText(f"<span style='color:#c0392b;'>{escape(message)}</span>")
+        err = theme.role_color("error").name()
+        self.detected_label.setText(f"<span style='color:{err};'>{escape(message)}</span>")
         self.log_message(f"Header read failed: {message}")
 
     def update_model_limits(self, max_context):
@@ -493,5 +491,6 @@ class SettingsDock(QWidget):
         self.log_text.appendPlainText(f"[{ts}] {text}")
 
     def update_status(self, text):
-        ts = datetime.now().strftime("%H:%M:%S")
-        self.status_label.setText(f"[{ts}] {text}")
+        # Status now lives in the log; kept as a thin alias so callers
+        # (MainWindow) don't need to change.
+        self.log_message(text)

@@ -18,11 +18,8 @@ from settings_dock import SettingsDock
 from chat_log_dock import ChatLogDock
 from code_highlighter import CodeHighlighter
 from chat_input import ChatInput
-from transcript_view import TranscriptView, USER_COLOR, ASSISTANT_COLOR, ERROR_COLOR
-
-USER_COLOR = "#2d7dd2"
-ASSISTANT_COLOR = "#3aa657"
-ERROR_COLOR = "#c0392b"
+from transcript_view import TranscriptView
+import theme
 
 
 class MainWindow(QMainWindow):
@@ -54,6 +51,11 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._build_status_bar()
         self._update_buttons()
+
+        # Follow the system light/dark scheme: live-painted widgets repaint on
+        # their own, but the transcript bakes colours into its document, so it
+        # (and the tree's cached rows) must be rebuilt when the scheme flips.
+        theme.on_scheme_change(self._on_color_scheme_changed)
 
         if not LLAMA_AVAILABLE:
             self.settings_dock.log_message(
@@ -320,9 +322,9 @@ class MainWindow(QMainWindow):
 
         from datetime import datetime
         ts = datetime.now().strftime("%H:%M:%S")
-        self.transcript.insert_header("You", USER_COLOR, ts)
+        self.transcript.insert_header("You", theme.role_color("user"), ts)
         self.transcript.append_body_text(user_text)
-        self.transcript.insert_header("Assistant", ASSISTANT_COLOR, ts)
+        self.transcript.insert_header("Assistant", theme.role_color("assistant"), ts)
 
         # Note: messages are saved by chat_engine.stream_response() in its finally block
         self.streaming = True
@@ -379,7 +381,7 @@ class MainWindow(QMainWindow):
 
     def _on_generation_failed(self, message):
         self.transcript.flush()
-        self.transcript.insert_footer(f"[Error] {message}", color=ERROR_COLOR)
+        self.transcript.insert_footer(f"[Error] {message}", color=theme.role_color("error"))
         self.streaming = False
         self._update_buttons()
         self.chat_log_dock.update_history(self.engine)
@@ -475,6 +477,13 @@ class MainWindow(QMainWindow):
             "streaming chat with stop / regenerate, and live token stats.")
 
     # ── Window lifecycle ─────────────────────────────────────────────────
+
+    def _on_color_scheme_changed(self):
+        """Re-render colour-baked views after a system light/dark switch."""
+        if not self.streaming:
+            self.transcript.rebuild_from_history(self.engine.history)
+        # The tree repaints live, but its preview pane bakes colours; refresh it.
+        self.chat_log_dock._populate_tree()
 
     def closeEvent(self, event):
         if self.worker is not None and self.worker.isRunning():

@@ -1,15 +1,16 @@
 # transcript_view.py
 """Read-only transcript pane: renders conversation turns with role headers,
 code-highlighted assistant body text, and token-stat footers."""
-import sys
-
 from PySide6.QtWidgets import QTextEdit
 from PySide6.QtGui import (
     QTextCursor, QTextCharFormat, QTextBlockFormat, QColor, QFont,
 )
 
 from code_highlighter import CodeHighlighter
+import theme
 
+# Legacy hex names kept so existing imports keep working; the live colours come
+# from ``theme`` (palette-aware) at render time.
 USER_COLOR = "#2d7dd2"
 ASSISTANT_COLOR = "#3aa657"
 ERROR_COLOR = "#c0392b"
@@ -40,7 +41,7 @@ class TranscriptView(QTextEdit):
         self._meta_block.setTopMargin(2)
 
         self._meta_fmt = QTextCharFormat()
-        self._meta_fmt.setForeground(QColor("#8a8f98"))
+        self._meta_fmt.setForeground(theme.muted_text())
         self._body_fmt = QTextCharFormat()
 
     @staticmethod
@@ -86,12 +87,12 @@ class TranscriptView(QTextEdit):
         self.setTextCursor(cursor)
         self._scroll_bottom()
 
-    def insert_footer(self, text: str, color: str = "#8a8f98"):
+    def insert_footer(self, text: str, color=None):
         """Insert a footer line (token stats, errors, etc.)."""
         cursor = self._cursor_at_end()
         cursor.insertBlock(self._meta_block)
         fmt = QTextCharFormat()
-        fmt.setForeground(QColor(color))
+        fmt.setForeground(theme.muted_text() if color is None else QColor(color))
         cursor.insertText(text, fmt)
         self.setTextCursor(cursor)
         self._scroll_bottom()
@@ -111,8 +112,13 @@ class TranscriptView(QTextEdit):
         self._scroll_bottom()
 
     def clear(self):
-        """Clear the transcript and reset the code highlighter."""
+        """Clear the transcript and reset the code highlighter.
+
+        Re-initialises the cached formats too, so a rebuild after a system
+        light/dark switch picks up the fresh palette colours.
+        """
         super().clear()
+        self._init_formats()
         self._code_highlighter = CodeHighlighter()
 
     def rebuild_from_history(self, history: list[dict]):
@@ -122,18 +128,18 @@ class TranscriptView(QTextEdit):
         optionally ``timestamp``, ``tokens``, ``tokens_per_sec``,
         ``finish_reason``.
         """
-        print(f"[DEBUG rebuild] history has {len(history)} messages", file=sys.stderr)
         self.clear()
         for msg in history:
             role = msg["role"]
             if role == "user":
-                self.insert_header("You", USER_COLOR, msg.get("timestamp", ""))
+                self.insert_header("You", theme.role_color("user"),
+                                   msg.get("timestamp", ""))
                 self.append_body_text(msg.get("content", ""))
             elif role == "assistant":
-                self.insert_header("Assistant", ASSISTANT_COLOR, msg.get("timestamp", ""))
+                self.insert_header("Assistant", theme.role_color("assistant"),
+                                   msg.get("timestamp", ""))
                 cursor = self._cursor_at_end()
                 content = msg.get("content", "")
-                print(f"[DEBUG rebuild] assistant msg len={len(content)}, has_backticks={'```' in content}", file=sys.stderr)
                 self._code_highlighter.render(content, cursor)
                 self.setTextCursor(cursor)
                 self._scroll_bottom()
